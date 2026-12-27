@@ -7,11 +7,12 @@ import type {
 import { loadBible } from "./bible";
 import axios from "axios";
 
-// Fonte pública da liturgia diária em PT-BR.
-const LITURGIA_API_BASE = "https://liturgia.up.railway.app";
+// Fonte pública da liturgia diária em PT-BR (V3 — a V1 foi descontinuada com HTTP 410).
+// Documentação: https://github.com/Dancrf/liturgia-diaria
+const LITURGIA_API_BASE = "https://liturgia.up.railway.app/v3/";
 const FETCH_TIMEOUT_MS = 15_000;
 
-// Formato bruto retornado pela API.
+// Formato bruto retornado pela API V3.
 interface RawReading {
   referencia?: string;
   titulo?: string;
@@ -19,18 +20,26 @@ interface RawReading {
   refrao?: string;
 }
 
-interface RawLiturgiaResponse {
-  data?: string; // "DD/MM/YYYY"
+interface RawLeitura {
+  ordem?: number;
+  tipo?: string; // "leitura" | "salmo" | "aclamacao" | "evangelho" | "extra"
+  rotulo?: string;
+  opcoes?: RawReading[];
+}
+
+interface RawCelebracao {
+  id?: string;
   liturgia?: string;
   cor?: string;
-  dia?: string; // oração do dia (coleta)
-  oferendas?: string;
-  comunhao?: string;
-  primeiraLeitura?: RawReading | string;
-  salmo?: RawReading | string;
-  segundaLeitura?: RawReading | string;
-  evangelho?: RawReading | string;
+  principal?: boolean;
+  oracoes?: { coleta?: string; oferendas?: string; comunhao?: string };
   antifonas?: { entrada?: string; comunhao?: string };
+  leituras?: RawLeitura[];
+}
+
+export interface RawLiturgiaResponseV3 {
+  data?: string; // "DD/MM/YYYY"
+  celebracoes?: RawCelebracao[];
 }
 
 /** Converte "YYYY-MM-DD" em partes numéricas para a query da API. */
@@ -53,7 +62,6 @@ export function todayIsoSaoPaulo(): string {
   return fmt.format(new Date()); // en-CA já produz "YYYY-MM-DD"
 }
 
-/** Normaliza um campo de leitura que pode vir como objeto ou string ("Não há ..."). */
 function cleanText(text: string): string[] {
   return text
     .toLowerCase()
@@ -164,8 +172,8 @@ export function resolvePsalmVerses(referencia: string, texto: string): string {
 }
 
 /** Normaliza um campo de leitura que pode vir como objeto ou string ("Não há ..."). */
-function normalizeReading(raw: RawReading | string | undefined, isPsalm = false): LiturgyReading | null {
-  if (!raw || typeof raw === "string") return null;
+function normalizeReading(raw: RawReading | undefined, isPsalm = false): LiturgyReading | null {
+  if (!raw || typeof raw !== "object") return null;
   if (!raw.texto && !raw.referencia) return null;
   let ref = raw.referencia ?? "";
   if (isPsalm && ref && raw.texto) {
@@ -179,18 +187,69 @@ function normalizeReading(raw: RawReading | string | undefined, isPsalm = false)
   };
 }
 
+/** Primeira opção de uma leitura (a API pode trazer leituras alternativas). */
+function firstOption(leitura: RawLeitura | undefined): RawReading | undefined {
+  return leitura?.opcoes?.find(o => o && (o.texto || o.referencia));
+}
+
+/**
+ * Converte o payload V3 no formato da tabela. Usa a celebração marcada como
+ * `principal` (ou a primeira). Leituras do tipo "leitura" viram primeira/segunda
+ * leitura na ordem em que aparecem; "aclamacao" e "extra" são ignoradas.
+ */
+export function parseLiturgyV3(raw: RawLiturgiaResponseV3, isoDate: string): InsertDailyLiturgy {
+  const celebracoes = raw?.celebracoes ?? [];
+  const celebracao = celebracoes.find(c => c.principal) ?? celebracoes[0];
+  if (!celebracao) {
+    throw new Error(`Liturgia API não retornou celebrações para ${isoDate}`);
+  }
+
+  const leituras = [...(celebracao.leituras ?? [])].sort(
+    (a, b) => (a.ordem ?? 0) - (b.ordem ?? 0),
+  );
+  const lidas = leituras.filter(l => l.tipo === "leitura");
+  const salmo = leituras.find(l => l.tipo === "salmo");
+  const evangelho = leituras.find(l => l.tipo === "evangelho");
+
+  const gospel = normalizeReading(firstOption(evangelho));
+  if (!gospel) {
+    throw new Error(`Liturgia API não retornou evangelho para ${isoDate}`);
+  }
+
+  const prayers: LiturgyPrayers = {
+    coleta: celebracao.oracoes?.coleta,
+    oferendas: celebracao.oracoes?.oferendas,
+    comunhao: celebracao.oracoes?.comunhao,
+  };
+
+  const antiphons: LiturgyAntiphons | undefined = celebracao.antifonas
+    ? { entrada: celebracao.antifonas.entrada, comunhao: celebracao.antifonas.comunhao }
+    : undefined;
+
+  return {
+    liturgyDate: isoDate,
+    celebration: celebracao.liturgia ?? null,
+    color: celebracao.cor ?? null,
+    firstReading: normalizeReading(firstOption(lidas[0])),
+    psalm: normalizeReading(firstOption(salmo), true),
+    secondReading: normalizeReading(firstOption(lidas[1])),
+    gospel,
+    prayers,
+    antiphons,
+  };
+}
+
 /**
  * Busca a liturgia de uma data na API externa e devolve já no formato da tabela.
  * Lança em caso de erro de rede, timeout ou payload inválido.
  */
-
 export async function fetchLiturgyForDate(isoDate: string): Promise<InsertDailyLiturgy> {
   const { dia, mes, ano } = isoToParts(isoDate);
-  const url = `${LITURGIA_API_BASE}/?dia=${dia}&mes=${mes}&ano=${ano}`;
+  const url = `${LITURGIA_API_BASE}?dia=${dia}&mes=${mes}&ano=${ano}`;
 
-  let raw: RawLiturgiaResponse;
+  let raw: RawLiturgiaResponseV3;
   try {
-    const res = await axios.get<RawLiturgiaResponse>(url, {
+    const res = await axios.get<RawLiturgiaResponseV3>(url, {
       timeout: FETCH_TIMEOUT_MS,
       headers: { Accept: "application/json" },
     });
@@ -199,30 +258,5 @@ export async function fetchLiturgyForDate(isoDate: string): Promise<InsertDailyL
     throw new Error(`Erro ao buscar liturgia da API externa para ${isoDate}: ${error.message}`);
   }
 
-  const gospel = normalizeReading(raw.evangelho);
-  if (!gospel) {
-    throw new Error(`Liturgia API não retornou evangelho para ${isoDate}`);
-  }
-
-  const prayers: LiturgyPrayers = {
-    coleta: raw.dia,
-    oferendas: raw.oferendas,
-    comunhao: raw.comunhao,
-  };
-
-  const antiphons: LiturgyAntiphons | undefined = raw.antifonas
-    ? { entrada: raw.antifonas.entrada, comunhao: raw.antifonas.comunhao }
-    : undefined;
-
-  return {
-    liturgyDate: isoDate,
-    celebration: raw.liturgia ?? null,
-    color: raw.cor ?? null,
-    firstReading: normalizeReading(raw.primeiraLeitura),
-    psalm: normalizeReading(raw.salmo, true),
-    secondReading: normalizeReading(raw.segundaLeitura),
-    gospel,
-    prayers,
-    antiphons,
-  };
+  return parseLiturgyV3(raw, isoDate);
 }
